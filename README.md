@@ -9,8 +9,8 @@ page opens fast.
 
 | Entry | Scope |
 |---|---|
-| **Settings → Token usage** | every session, last 7 days by default |
-| **Usage** tab next to Chat / Trajectory | the current session, all time by default |
+| **Settings → Token usage** | every session, last 30 days by default |
+| **Usage** tab next to Chat / Trajectory | the current session, last 30 days by default |
 
 Both views share one data source and one set of numbers. The tab starts on the
 session it belongs to; clearing the selection counts every session.
@@ -34,6 +34,11 @@ session it belongs to; clearing the selection counts every session.
   double counts.
 - Cache hit rate = cache read ÷ (uncached input + cache write + cache read).
 - Daily buckets are folded in the browser's timezone.
+- The trend axis covers the whole selected range: a day without usage is a
+  bucket of zero, not a missing one, so the line falls back to zero instead of
+  skipping the day. "All time" starts at the first recorded call rather than
+  the epoch, and a range wider than 3660 days or 744 hours keeps its most
+  recent buckets only.
 - Rows live in `$DSH_HOME/storages/token-usage/usage.db`; the session log stays
   the source of truth, and a full re-scan reproduces the same numbers.
 

@@ -8,6 +8,12 @@ window.__ModuleLoader__.load({
     const NS = 'token-usage'
     const DAY_MS = 86_400_000
     const PICKER_ROW_LIMIT = 200
+    // The range a surface shows before the reader picks one: the last 30 days.
+    const DEFAULT_PRESET = '30d'
+    const DEFAULT_DAYS = 30
+    // "All time" asks the Host for everything; the first record it sends back
+    // is where the range really starts.
+    const ALL_TIME = 1
 
     const zh = {
       nav: 'Token 用量',
@@ -225,11 +231,11 @@ window.__ModuleLoader__.load({
 
     function rangeForPreset(preset) {
       const now = Date.now()
-      // 1 rather than 0: a Host build that falls back on a falsy `from` would
-      // otherwise narrow "all time" to its default window.
-      if (preset === 'all') return { from: 1, to: now }
+      // ALL_TIME rather than 0: a Host build that falls back on a falsy `from`
+      // would otherwise narrow "all time" to its default window.
+      if (preset === 'all') return { from: ALL_TIME, to: now }
       if (preset === 'today') return { from: startOfToday(now), to: now }
-      if (preset === '30d') return { from: startOfToday(now) - 29 * DAY_MS, to: now }
+      if (preset === '30d') return { from: startOfToday(now) - (DEFAULT_DAYS - 1) * DAY_MS, to: now }
       return { from: startOfToday(now) - 6 * DAY_MS, to: now }
     }
 
@@ -251,6 +257,55 @@ window.__ModuleLoader__.load({
         days.set(key, day)
       }
       return [...days.values()].sort((left, right) => left.bucket - right.bucket)
+    }
+
+    /**
+     * The bucket grid of a range: every local day, or every hour of the Host's
+     * hour grid. A stretch without usage is a bucket of its own, so the axis
+     * has no holes and the line can fall back to zero. A range wider than the
+     * limit keeps its most recent buckets only.
+     */
+    function denseAxis(from, to, granularity) {
+      // Days keep a decade of history; hours keep a month, since an hour view
+      // of a long history would draw more points than the chart can carry.
+      const limit = granularity === 'hour' ? 744 : 3660
+      const buckets = []
+      if (granularity === 'hour') {
+        // The Host groups hours on the viewer's UTC offset; the same shift
+        // keeps the filled hours on the grid the returned buckets use.
+        const shift = -new Date().getTimezoneOffset() * 60_000
+        const last = Math.floor((to + shift) / 3_600_000) * 3_600_000 - shift
+        const first = to - from > (limit - 1) * 3_600_000
+          ? last - (limit - 1) * 3_600_000
+          : Math.floor((from + shift) / 3_600_000) * 3_600_000 - shift
+        for (let time = first; time <= last; time += 3_600_000) buckets.push(time)
+      } else {
+        // Days are counted on the calendar, so the axis follows the reader's
+        // clock and a day that skips midnight still lands on its own bucket.
+        const last = new Date(to)
+        last.setHours(0, 0, 0, 0)
+        const cursor = new Date(from)
+        cursor.setHours(0, 0, 0, 0)
+        if (to - from > limit * DAY_MS) {
+          cursor.setTime(last.getTime())
+          cursor.setDate(cursor.getDate() - (limit - 1))
+        }
+        for (;;) {
+          buckets.push(cursor.getTime())
+          const next = new Date(cursor)
+          next.setDate(next.getDate() + 1)
+          next.setHours(0, 0, 0, 0)
+          if (next.getTime() <= cursor.getTime() || next.getTime() > to) break
+          cursor.setTime(next.getTime())
+        }
+      }
+      return buckets
+    }
+
+    /** Align a sparse series to the axis: a bucket without usage reads as zero. */
+    function fillSeries(axis, points) {
+      const index = new Map(points.map(point => [point.bucket, point]))
+      return axis.map(bucket => index.get(bucket) ?? { bucket, in: 0, out: 0, cacheRead: 0, cacheWrite: 0 })
     }
 
     /** Animate one displayed number toward its new value. */
@@ -281,7 +336,7 @@ window.__ModuleLoader__.load({
     /** Shared data pipeline: one instance per mounted surface. */
     function useUsageData(t, defaultSession, initialPreset) {
       const [preset, setPreset] = useState(initialPreset)
-      const [customFrom, setCustomFrom] = useState(dateInputValue(Date.now() - 6 * DAY_MS))
+      const [customFrom, setCustomFrom] = useState(dateInputValue(Date.now() - (DEFAULT_DAYS - 1) * DAY_MS))
       const [customTo, setCustomTo] = useState(dateInputValue(Date.now()))
       const [customError, setCustomError] = useState(null)
       const [range, setRange] = useState(() => rangeForPreset(initialPreset))
@@ -383,11 +438,21 @@ window.__ModuleLoader__.load({
 
       const view = useMemo(() => {
         const fallback = { in: 0, out: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0, cacheHitRate: null }
-        if (data === null) return { series: [], granularity: 'hour', totals: fallback }
+        if (data === null) return { series: [], axis: [], start: 0, granularity: 'hour', totals: fallback }
         const span = data.to - data.from
         const unit = grain === 'auto' ? (span > 3 * DAY_MS ? 'day' : 'hour') : grain
+        const folded = unit === 'day' ? foldLocalDays(data.series) : data.series
+        if (folded.length === 0) return { series: [], axis: [], start: data.from, granularity: unit, totals: data.totals }
+        // "All time" starts at the first record instead of the epoch, so the
+        // axis begins where the history does.
+        const start = data.from <= ALL_TIME ? folded[0].bucket : data.from
+        // A stretch without usage is a zero bucket, not a missing one: the axis
+        // covers the whole range so the line can fall back to zero.
+        const axis = denseAxis(start, data.to, unit)
         return {
-          series: unit === 'day' ? foldLocalDays(data.series) : data.series,
+          series: fillSeries(axis, folded),
+          axis,
+          start,
           granularity: unit,
           totals: data.totals,
         }
@@ -853,7 +918,7 @@ window.__ModuleLoader__.load({
           onChange: value => {
             data.setPreset(value)
             if (value === 'custom') {
-              data.setCustomFrom(dateInputValue(data.range.from > 1 ? data.range.from : Date.now() - 6 * DAY_MS))
+              data.setCustomFrom(dateInputValue(data.view.start > 1 ? data.view.start : Date.now() - (DEFAULT_DAYS - 1) * DAY_MS))
               data.setCustomTo(dateInputValue(data.range.to))
             }
           },
@@ -1085,7 +1150,9 @@ window.__ModuleLoader__.load({
         const left = Math.min(Math.max(x(hover), 104), width - 104)
         const rows = series.map(item => ({ key: item.key, label: item.label, color: item.color, value: item.values[hover] ?? 0 }))
         const body = stacked ? rows : rows.filter(row => row.value > 0)
-        const head = stacked ? [{ key: 'total', label: t('cardTotal'), value: totals[hover] }] : []
+        // The total rides along in every mode, so a day without usage still
+        // reads as a number instead of an empty box.
+        const head = [{ key: 'total', label: t('cardTotal'), value: totals[hover] }]
         const list = [...head, ...body]
         tooltip = h('foreignObject', { x: left - 100, y: 4, width: 200, height: 34 + list.length * 16, style: { pointerEvents: 'none' } },
           h('div', { className: 'tu-tip', xmlns: 'http://www.w3.org/1999/xhtml', style: styles.tip },
@@ -1272,7 +1339,7 @@ window.__ModuleLoader__.load({
 
     /** Main-column dashboard: flat cards, a ring summary, and a soft area chart. */
     function UsageDashboard({ t, sessionId }) {
-      const data = useUsageData(t, sessionId, 'all')
+      const data = useUsageData(t, sessionId, DEFAULT_PRESET)
       useEffect(() => { ensureStageStyles() }, [])
       const totals = data.totals
       const parts = [
@@ -1287,13 +1354,15 @@ window.__ModuleLoader__.load({
 
       // Both trend cards read the same chart component, so their series are
       // prepared here in one shape: buckets plus one value list per series.
+      // Both charts share one axis, so a stretch without usage reads as zero
+      // in either of them.
       const usageChart = useMemo(() => ({
-        buckets: data.view.series.map(point => point.bucket),
+        buckets: data.view.axis,
         series: usageSeries(data.view.series, t),
-      }), [data.view.series, t])
+      }), [data.view.axis, data.view.series, t])
 
       const modelChart = useMemo(() => {
-        const buckets = [...new Set(data.modelView.series.map(point => point.bucket))].sort((left, right) => left - right)
+        const buckets = data.view.axis
         const indexOf = new Map(buckets.map((bucket, index) => [bucket, index]))
         const series = models.map(model => {
           const values = new Array(buckets.length).fill(0)
@@ -1305,7 +1374,7 @@ window.__ModuleLoader__.load({
           return { key: model.model, label: modelLabel(model.model), color: modelColors.get(model.model), values }
         })
         return { buckets, series }
-      }, [data.modelView.series, models, modelColors])
+      }, [data.modelView.series, data.view.axis, models, modelColors])
 
       // The stage paints the ambient wash; the dashboard column floats on it.
       return h('div', { className: 'tu-stage', style: styles.stage },
@@ -1409,7 +1478,7 @@ window.__ModuleLoader__.load({
 
     /** Settings surface: the compact form-style layout it shipped with. */
     function SettingsPanel({ t }) {
-      const data = useUsageData(t, undefined, '7d')
+      const data = useUsageData(t, undefined, DEFAULT_PRESET)
       useEffect(() => { ensureStageStyles() }, [])
       const totals = data.totals
       const cards = [
@@ -1422,9 +1491,9 @@ window.__ModuleLoader__.load({
         { label: t('cardCalls'), value: formatNumber(totals.calls), hint: formatExact(totals.calls) },
       ]
       const usageChart = useMemo(() => ({
-        buckets: data.view.series.map(point => point.bucket),
+        buckets: data.view.axis,
         series: usageSeries(data.view.series, t),
-      }), [data.view.series, t])
+      }), [data.view.axis, data.view.series, t])
       return h('div', { className: 'tu-stage tu-stage-soft', style: styles.page },
         h('div', { style: styles.header },
           h('h2', { style: styles.title }, t('title')),
