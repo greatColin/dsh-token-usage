@@ -4,7 +4,14 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">中文</a></p>
 
-<p align="center">[![dsh](https://img.shields.io/badge/dsh-0.2.x-4b6bfb)](#compatibility) [![license](https://img.shields.io/badge/license-MIT-3da639)](LICENSE) [![platform](https://img.shields.io/badge/platform-web%20GUI-8b5cf6)](#compatibility) [![topic](https://img.shields.io/badge/topic-dsh--plugin-orange)](https://github.com/topics/dsh-plugin) ![Token usage panel](docs/demo.png)</p>
+<div align="center">
+
+<a href="#compatibility"><img src="https://img.shields.io/badge/dsh-0.2.x-4b6bfb" alt="dsh"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3da639" alt="license"></a>
+<a href="#compatibility"><img src="https://img.shields.io/badge/platform-web%20GUI-8b5cf6" alt="platform"></a>
+<a href="https://github.com/topics/dsh-plugin"><img src="https://img.shields.io/badge/topic-dsh--plugin-orange" alt="topic"></a>
+
+</div>
 
 > Hourly token usage per session and workspace, read straight from the session
 > logs the Harness already writes — no proxy, no account, no network.
