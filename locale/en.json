@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Token usage",
-    "description": "Hourly token usage per session, filterable by session and workspace.",
+    "description": "Hourly token usage per session and workspace, with a trend chart and cache hit rate — Settings → Token usage.",
     "detail": "docs/DETAIL.md"
   }
 }
