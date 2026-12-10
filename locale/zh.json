@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Token 用量",
-    "description": "按小时统计每个会话的 Token 消耗，含趋势图与缓存命中率 —— 设置 → Token 用量。",
+    "description": "按小时统计每个会话的 Token 消耗，含趋势图、按模型排行与美元费用估算 —— 设置 → Token 用量。",
     "detail": "docs/DETAIL.md"
   }
 }

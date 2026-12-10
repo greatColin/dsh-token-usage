@@ -1,6 +1,9 @@
 /**
  * Token usage Host half: a durable per-request usage table derived from the
- * durable Session logs, plus the JSON API the Web page reads.
+ * durable Session logs, plus the JSON API the Web page reads. Cost rides the
+ * same rows as an estimate: a local pricing table (`pricing.json`, official
+ * list prices in USD per 1M tokens plus a per-model multiplier) folds them
+ * into a number — never a bill.
  *
  * The log stays the source of truth: a session file is re-parsed as a whole and
  * its rows are replaced atomically, so rows are idempotent by
@@ -18,6 +21,30 @@ import { DatabaseSync } from 'node:sqlite'
 const ZSTD_MAGIC = 0xFD2FB528
 const HOUR_MS = 3_600_000
 const SYNC_THROTTLE_MS = 1500
+
+/** The four token kinds a price is quoted for, USD per 1M tokens. */
+const PRICE_FIELDS = ['in', 'out', 'cacheRead', 'cacheWrite']
+
+/**
+ * Official list prices (USD per 1M tokens) for every model the local logs have
+ * seen, gathered 2026-12: DeepSeek quotes peak rates (off-peak is half),
+ * Claude Haiku 5.5 quotes the <=100K prompt tier, GLM follows the z.ai
+ * international listing. A relay's real rate is expressed with the per-model
+ * multiplier instead of editing the unit prices.
+ */
+const DEFAULT_PRICING = {
+  currency: 'USD',
+  models: {
+    'deepseek-v4.1-flash': { in: 0.30, out: 1.20, cacheRead: 0.006, cacheWrite: 0, multiplier: 1 },
+    'deepseek-flash': { in: 0.30, out: 1.20, cacheRead: 0.006, cacheWrite: 0, multiplier: 1 },
+    'MiniMax-M3.1-Flash': { in: 0.15, out: 0.60, cacheRead: 0.015, cacheWrite: 0, multiplier: 1 },
+    'MiniMax-M4': { in: 0.80, out: 3.10, cacheRead: 0.05, cacheWrite: 0, multiplier: 1 },
+    'glm-5.3': { in: 1.40, out: 4.40, cacheRead: 0.26, cacheWrite: 0, multiplier: 1 },
+    'glm-5.3-flash': { in: 0.37, out: 1.25, cacheRead: 0.075, cacheWrite: 0, multiplier: 1 },
+    'claude-haiku-5-5': { in: 0.10, out: 0.50, cacheRead: 0.01, cacheWrite: 0.125, multiplier: 1 },
+    'gpt-6.2-sol': { in: 2.00, out: 10.00, cacheRead: 0.10, cacheWrite: 2.50, multiplier: 1 },
+  },
+}
 
 /** Registered plugin services: the Host HTTP carrier is the only requirement. */
 export const inject = ['webServer']
@@ -108,6 +135,32 @@ function usageOf (event) {
     if (typeof usage === 'object' && usage !== null) return usage
   }
   return undefined
+}
+
+/**
+ * Validate one candidate pricing table, from the editor or the file.
+ * @param {unknown} raw parsed JSON value.
+ * @returns {{pricing:object|null,error:string|null}} the normalized table, or the reason it is rejected.
+ */
+function normalizePricing (raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { pricing: null, error: 'pricing must be a JSON object' }
+  const source = raw.models
+  if (source === null || typeof source !== 'object' || Array.isArray(source)) return { pricing: null, error: 'pricing.models must be an object keyed by model name' }
+  const models = {}
+  for (const [name, entry] of Object.entries(source)) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return { pricing: null, error: `models.${name} must be an object` }
+    const numbers = {}
+    for (const field of PRICE_FIELDS) {
+      const value = Number(entry[field] ?? 0)
+      if (!Number.isFinite(value) || value < 0) return { pricing: null, error: `models.${name}.${field} must be a number >= 0` }
+      numbers[field] = value
+    }
+    const multiplier = entry.multiplier === undefined ? 1 : Number(entry.multiplier)
+    if (!Number.isFinite(multiplier) || multiplier < 0) return { pricing: null, error: `models.${name}.multiplier must be a number >= 0` }
+    models[name] = { ...numbers, multiplier }
+  }
+  const currency = typeof raw.currency === 'string' && raw.currency.length > 0 ? raw.currency : 'USD'
+  return { pricing: { currency, models }, error: null }
 }
 
 /**
@@ -245,6 +298,7 @@ export function apply (ctx) {
   const sessionsRoot = path.join(home, 'sessions')
   const storeDir = path.join(home, 'storages', 'token-usage')
   fs.mkdirSync(storeDir, { recursive: true })
+  const pricingFile = path.join(storeDir, 'pricing.json')
   const db = new DatabaseSync(path.join(storeDir, 'usage.db'))
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA synchronous = NORMAL')
@@ -383,15 +437,74 @@ export function apply (ctx) {
   }
 
   /**
-   * Answer one page query.
-   * @param {URL} url request URL.
-   * @param {import('node:http').ServerResponse} res response.
+   * Read the pricing table, seeding it with official list prices on first use.
+   * @returns {{pricing:object,error:string|null}} the table plus a parse failure note.
    */
-  function overview (url, res) {
-    const now = Date.now()
-    if (url.searchParams.get('refresh') === '1' || now - lastSyncAt > SYNC_THROTTLE_MS) sync(false)
+  function readPricing () {
+    let text
+    try {
+      text = fs.readFileSync(pricingFile, 'utf8')
+    } catch {
+      savePricing(DEFAULT_PRICING)
+      return { pricing: structuredClone(DEFAULT_PRICING), error: null }
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch (error) {
+      return { pricing: { currency: 'USD', models: {} }, error: `pricing.json is not valid JSON: ${String(error.message ?? error)}` }
+    }
+    const { pricing, error } = normalizePricing(parsed)
+    if (pricing === null) return { pricing: { currency: 'USD', models: {} }, error: `pricing.json is invalid: ${error}` }
+    return { pricing, error: null }
+  }
+
+  /**
+   * Persist one normalized table; the rename keeps a torn write from surviving.
+   * @param {object} pricing normalized table.
+   */
+  function savePricing (pricing) {
+    const temp = `${pricingFile}.tmp`
+    fs.writeFileSync(temp, `${JSON.stringify(pricing, null, 2)}\n`)
+    fs.renameSync(temp, pricingFile)
+  }
+
+  /**
+   * Estimate one model's charge in the table's currency, priced twice: with
+   * the multiplier and at the official list price that multiplier scales.
+   * @param {object} models pricing entries.
+   * @param {string} model model name ('' when the call carried none).
+   * @param {object} totals usage totals with tok_in / tok_out / tok_cache_read / tok_cache_write.
+   * @returns {{cost:number,costOriginal:number}|null both estimates, or null when the model is unpriced.
+   */
+  function costOf (models, model, totals) {
+    const price = models[model]
+    if (price === undefined) return null
+    const raw = (totals.tok_in * price.in + totals.tok_out * price.out
+      + totals.tok_cache_read * price.cacheRead + totals.tok_cache_write * price.cacheWrite) / 1e6
+    return { cost: raw * price.multiplier, costOriginal: raw }
+  }
+
+  /**
+   * Models that have usage but no price entry; the editor offers them one-click.
+   * @param {object} models pricing entries.
+   * @returns {string[]} unpriced model names.
+   */
+  function unpricedModels (models) {
+    const known = new Set(Object.keys(models))
+    return db.prepare("SELECT DISTINCT model FROM usage WHERE model IS NOT NULL AND model <> '' ORDER BY model")
+      .all().map(row => row.model).filter(model => !known.has(model))
+  }
+
+  /**
+   * Shared query window: parse the page's filters into the SQL clause the
+   * overview and models endpoints aggregate over.
+   * @param {URL} url request URL.
+   * @returns {{from:number,to:number,scope:string[],clause:string,params:unknown[],bucket:{unit:string,size:number},tzShift:number}} the window.
+   */
+  function queryWindow (url) {
     const rawTo = Number(url.searchParams.get('to'))
-    const to = Number.isFinite(rawTo) && rawTo > 0 ? rawTo : now
+    const to = Number.isFinite(rawTo) && rawTo > 0 ? rawTo : Date.now()
     const rawFrom = Number(url.searchParams.get('from'))
     const from = Number.isFinite(rawFrom) && rawFrom >= 0 ? rawFrom : to - 7 * 24 * 3_600_000
     const requested = (url.searchParams.get('sessions') ?? '').split(',').map(value => value.trim()).filter(Boolean)
@@ -402,34 +515,69 @@ export function apply (ctx) {
     const bucket = granularityParam === 'day' || (granularityParam !== 'hour' && span > 3 * 24 * 3_600_000)
       ? { unit: 'day', size: 24 }
       : { unit: 'hour', size: 1 }
-    // The browser reports its UTC offset in minutes; shifting by the local offset
-    // makes hourly and daily buckets start at the viewer's local hour and midnight
-    // instead of UTC ones.
+    // The browser reports its UTC offset in minutes; shifting by the local
+    // offset makes hourly and daily buckets start at the viewer's local hour
+    // and midnight instead of UTC ones.
     const rawOffset = Number(url.searchParams.get('tzOffset'))
     const tzShift = Number.isFinite(rawOffset) ? -rawOffset * 60_000 : 0
-
     const where = ['charged = 1', 'time >= ?', 'time <= ?']
     const params = [from, to]
     if (scope.length > 0) {
       where.push(`session_id IN (${scope.map(() => '?').join(',')})`)
       params.push(...scope)
     }
-    const clause = where.join(' AND ')
+    return { from, to, scope, clause: where.join(' AND '), params, bucket, tzShift }
+  }
 
+  /**
+   * Per-model usage totals for a window: the shape both the models endpoint
+   * and the overview cost estimate read.
+   * @param {string} clause filters from queryWindow.
+   * @param {unknown[]} params clause parameters.
+   * @returns {object[]} one row per model, biggest total first.
+   */
+  function perModelTotals (clause, params) {
+    return db.prepare(`SELECT COALESCE(model, '') AS model,
+      COALESCE(SUM(tok_in),0) AS tok_in, COALESCE(SUM(tok_out),0) AS tok_out,
+      COALESCE(SUM(tok_cache_read),0) AS tok_cache_read, COALESCE(SUM(tok_cache_write),0) AS tok_cache_write,
+      COUNT(*) AS calls FROM usage WHERE ${clause} GROUP BY model
+      ORDER BY (SUM(tok_in)+SUM(tok_out)+SUM(tok_cache_read)+SUM(tok_cache_write)) DESC`).all(...params)
+  }
+
+  /**
+   * Answer one page query.
+   * @param {URL} url request URL.
+   * @param {import('node:http').ServerResponse} res response.
+   */
+  function overview (url, res) {
+    const now = Date.now()
+    if (url.searchParams.get('refresh') === '1' || now - lastSyncAt > SYNC_THROTTLE_MS) sync(false)
+    const window = queryWindow(url)
     const totals = db.prepare(`SELECT COALESCE(SUM(tok_in),0) AS tok_in, COALESCE(SUM(tok_out),0) AS tok_out,
       COALESCE(SUM(tok_cache_read),0) AS tok_cache_read, COALESCE(SUM(tok_cache_write),0) AS tok_cache_write,
-      COUNT(*) AS calls FROM usage WHERE ${clause}`).get(...params)
+      COUNT(*) AS calls FROM usage WHERE ${window.clause}`).get(...window.params)
     const series = db.prepare(`SELECT CAST((time + ?) / ? AS INTEGER) AS bucket, SUM(tok_in) AS tok_in, SUM(tok_out) AS tok_out,
       SUM(tok_cache_read) AS tok_cache_read, SUM(tok_cache_write) AS tok_cache_write
-      FROM usage WHERE ${clause} GROUP BY bucket ORDER BY bucket`).all(tzShift, bucket.size * 3_600_000, ...params)
+      FROM usage WHERE ${window.clause} GROUP BY bucket ORDER BY bucket`).all(window.tzShift, window.bucket.size * 3_600_000, ...window.params)
 
+    // Cost is per-model work — the table quotes each model separately — so the
+    // window's rows are folded by model and only then priced.
+    const { pricing } = readPricing()
+    let cost = null
+    let costOriginal = null
+    for (const row of perModelTotals(window.clause, window.params)) {
+      const priced = costOf(pricing.models, row.model, row)
+      if (priced === null) continue
+      cost = (cost ?? 0) + priced.cost
+      costOriginal = (costOriginal ?? 0) + priced.costOriginal
+    }
     const promptTokens = totals.tok_in + totals.tok_cache_read + totals.tok_cache_write
     sendJson(res, 200, {
-      granularity: bucket.unit,
-      bucketSize: bucket.size,
-      from,
-      to,
-      scope,
+      granularity: window.bucket.unit,
+      bucketSize: window.bucket.size,
+      from: window.from,
+      to: window.to,
+      scope: window.scope,
       totals: {
         in: totals.tok_in,
         out: totals.tok_out,
@@ -438,9 +586,11 @@ export function apply (ctx) {
         total: totals.tok_in + totals.tok_out + totals.tok_cache_read + totals.tok_cache_write,
         calls: totals.calls,
         cacheHitRate: promptTokens === 0 ? null : totals.tok_cache_read / promptTokens,
+        cost,
+        costOriginal,
       },
       series: series.map(row => ({
-        bucket: Number(row.bucket) * bucket.size * 3_600_000 - tzShift,
+        bucket: Number(row.bucket) * window.bucket.size * 3_600_000 - window.tzShift,
         in: row.tok_in,
         out: row.tok_out,
         cacheRead: row.tok_cache_read,
@@ -458,56 +608,38 @@ export function apply (ctx) {
   function models (url, res) {
     const now = Date.now()
     if (url.searchParams.get('refresh') === '1' || now - lastSyncAt > SYNC_THROTTLE_MS) sync(false)
-    const rawTo = Number(url.searchParams.get('to'))
-    const to = Number.isFinite(rawTo) && rawTo > 0 ? rawTo : now
-    const rawFrom = Number(url.searchParams.get('from'))
-    const from = Number.isFinite(rawFrom) && rawFrom >= 0 ? rawFrom : to - 7 * 24 * 3_600_000
-    const requested = (url.searchParams.get('sessions') ?? '').split(',').map(value => value.trim()).filter(Boolean)
-    const includeSubagents = url.searchParams.get('includeSubagents') !== '0'
-    const scope = requested.length === 0 ? [] : (includeSubagents ? withDescendants(requested) : requested)
-    const granularityParam = url.searchParams.get('granularity')
-    const span = to - from
-    const bucket = granularityParam === 'day' || (granularityParam !== 'hour' && span > 3 * 24 * 3_600_000)
-      ? { unit: 'day', size: 24 }
-      : { unit: 'hour', size: 1 }
-    const rawOffset = Number(url.searchParams.get('tzOffset'))
-    const tzShift = Number.isFinite(rawOffset) ? -rawOffset * 60_000 : 0
-
-    const where = ['charged = 1', 'time >= ?', 'time <= ?']
-    const params = [from, to]
-    if (scope.length > 0) {
-      where.push(`session_id IN (${scope.map(() => '?').join(',')})`)
-      params.push(...scope)
-    }
-    const clause = where.join(' AND ')
-
-    // A NULL model (calls that carried none) is reported as '' so it still groups.
-    const totals = db.prepare(`SELECT COALESCE(model, '') AS model,
-      COALESCE(SUM(tok_in),0) AS tok_in, COALESCE(SUM(tok_out),0) AS tok_out,
-      COALESCE(SUM(tok_cache_read),0) AS tok_cache_read, COALESCE(SUM(tok_cache_write),0) AS tok_cache_write,
-      COUNT(*) AS calls FROM usage WHERE ${clause} GROUP BY model ORDER BY (SUM(tok_in)+SUM(tok_out)+SUM(tok_cache_read)+SUM(tok_cache_write)) DESC`).all(...params)
+    const window = queryWindow(url)
+    const rows = perModelTotals(window.clause, window.params)
     const series = db.prepare(`SELECT COALESCE(model, '') AS model, CAST((time + ?) / ? AS INTEGER) AS bucket,
       SUM(tok_in) AS tok_in, SUM(tok_out) AS tok_out, SUM(tok_cache_read) AS tok_cache_read, SUM(tok_cache_write) AS tok_cache_write
-      FROM usage WHERE ${clause} GROUP BY model, bucket ORDER BY bucket`).all(tzShift, bucket.size * 3_600_000, ...params)
+      FROM usage WHERE ${window.clause} GROUP BY model, bucket ORDER BY bucket`).all(window.tzShift, window.bucket.size * 3_600_000, ...window.params)
+    const { pricing } = readPricing()
 
     sendJson(res, 200, {
-      granularity: bucket.unit,
-      bucketSize: bucket.size,
-      from,
-      to,
-      scope,
-      models: totals.map(row => ({
-        model: row.model,
-        in: row.tok_in,
-        out: row.tok_out,
-        cacheRead: row.tok_cache_read,
-        cacheWrite: row.tok_cache_write,
-        total: row.tok_in + row.tok_out + row.tok_cache_read + row.tok_cache_write,
-        calls: row.calls,
-      })),
+      granularity: window.bucket.unit,
+      bucketSize: window.bucket.size,
+      from: window.from,
+      to: window.to,
+      scope: window.scope,
+      // A NULL model (calls that carried none) is reported as '' so it still
+      // groups; it never has a price entry, so its cost reads as unpriced.
+      models: rows.map(row => {
+        const priced = costOf(pricing.models, row.model, row)
+        return {
+          model: row.model,
+          in: row.tok_in,
+          out: row.tok_out,
+          cacheRead: row.tok_cache_read,
+          cacheWrite: row.tok_cache_write,
+          total: row.tok_in + row.tok_out + row.tok_cache_read + row.tok_cache_write,
+          calls: row.calls,
+          cost: priced === null ? null : priced.cost,
+          costOriginal: priced === null ? null : priced.costOriginal,
+        }
+      }),
       series: series.map(row => ({
         model: row.model,
-        bucket: Number(row.bucket) * bucket.size * 3_600_000 - tzShift,
+        bucket: Number(row.bucket) * window.bucket.size * 3_600_000 - window.tzShift,
         total: row.tok_in + row.tok_out + row.tok_cache_read + row.tok_cache_write,
       })),
     })
@@ -546,6 +678,44 @@ export function apply (ctx) {
   }
 
   /**
+   * Read the pricing table for the editor.
+   * @param {import('node:http').ServerResponse} res response.
+   */
+  function pricingGet (res) {
+    const { pricing, error } = readPricing()
+    sendJson(res, 200, { currency: pricing.currency, models: pricing.models, unpriced: unpricedModels(pricing.models), error })
+  }
+
+  /**
+   * Validate and persist an edited pricing table.
+   * @param {import('node:http').IncomingMessage} req request.
+   * @param {import('node:http').ServerResponse} res response.
+   */
+  function pricingPost (req, res) {
+    let body = ''
+    let oversized = false
+    req.setEncoding('utf8')
+    req.on('data', chunk => {
+      if (body.length > 1_000_000) { oversized = true; return }
+      body += chunk
+    })
+    req.on('end', () => {
+      if (oversized) return sendJson(res, 413, { error: 'pricing table too large' })
+      let parsed
+      try {
+        parsed = JSON.parse(body)
+      } catch (error) {
+        return sendJson(res, 400, { error: `invalid JSON: ${String(error.message ?? error)}` })
+      }
+      const { pricing, error: reason } = normalizePricing(parsed)
+      if (pricing === null) return sendJson(res, 400, { error: reason })
+      savePricing(pricing)
+      ctx.logger?.info?.(`token-usage: pricing table saved (${Object.keys(pricing.models).length} model(s))`)
+      sendJson(res, 200, { currency: pricing.currency, models: pricing.models, unpriced: unpricedModels(pricing.models), error: null })
+    })
+  }
+
+  /**
    * Force a full re-read of every artifact.
    * @param {import('node:http').ServerResponse} res response.
    */
@@ -561,10 +731,12 @@ export function apply (ctx) {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
         if (req.method === 'POST' && url.pathname === '/token-usage/api/rescan') return rescan(res)
+        if (req.method === 'POST' && url.pathname === '/token-usage/api/pricing') return pricingPost(req, res)
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method not allowed' })
         if (url.pathname === '/token-usage/api/overview') return overview(url, res)
         if (url.pathname === '/token-usage/api/sessions') return sessionList(url, res)
         if (url.pathname === '/token-usage/api/models') return models(url, res)
+        if (url.pathname === '/token-usage/api/pricing') return pricingGet(res)
         return sendJson(res, 404, { error: 'not found' })
       } catch (error) {
         ctx.logger?.warn?.(`token-usage: request failed: ${String(error)}`)

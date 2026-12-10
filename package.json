@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Hourly token usage per session, filterable by session and workspace, read from the local session logs.",
+  "description": "Hourly token usage per session, filterable by session and workspace, read from the local session logs, with per-model breakdown and a USD cost estimate.",
   "license": "MIT",
   "repository": {
     "type": "git",
